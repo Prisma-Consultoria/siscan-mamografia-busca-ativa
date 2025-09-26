@@ -211,7 +211,7 @@ class SiscanReportExtractor(ABC):
 
     def _extract_lines_from_page(
             self, page: fitz.Page,
-            y_tolerance: int = 3) -> List[Tuple[str, float]]:
+            y_tolerance: int = 3) -> List[Tuple[str, float, float]]:
         """
         Reconstrói o texto de uma página do PDF utilizando PyMuPDF (fitz),
         agrupando palavras próximas verticalmente para formar linhas completas.
@@ -287,7 +287,7 @@ class SiscanReportExtractor(ABC):
 
     def _extract_labeled_field(self,
                                fields_dict: Dict[Optional[str], List[str]],
-                               section_name: str,
+                               section_name: Optional[str],
                                section_name_key: str,
                                clean_line: str,
                                extracted_lines: Set[str],
@@ -343,7 +343,7 @@ class SiscanReportExtractor(ABC):
                         value = new_value
 
                     data[f"{section_name_key}{TextUtils.normalize(field)}"] = (
-                        value
+                        value or ""
                     )
                     if value:
                         clean_line = clean_line.replace(value, "").strip()
@@ -356,6 +356,402 @@ class SiscanReportExtractor(ABC):
                         fields_dict[section_name].remove(field)
                         clean_line = clean_line.replace(field, "").strip()
         return clean_line
+
+    def _initialize_processing_data(self) -> Dict[str, Any]:
+        """
+        Inicializa os dados necessários para o processamento do relatório.
+
+        Returns:
+            Dict[str, Any]: Dicionário com dados inicializados incluindo
+                           sections_all, pages_data, pages_pending_lines e extracted_lines.
+        """
+        return {
+            'sections_all': self.get_sections_all(),
+            'pages_data': [],
+            'pages_pending_lines': {},
+            'extracted_lines': set()
+        }
+
+    def _get_page_indices(self, total_pages: int, selected_pages: Optional[List[int]]) -> List[int]:
+        """
+        Determina quais páginas devem ser processadas.
+
+        Args:
+            total_pages (int): Número total de páginas do documento.
+            selected_pages (Optional[List[int]]): Lista de páginas específicas ou None para todas.
+
+        Returns:
+            List[int]: Lista de índices de páginas a serem processadas (0-based).
+        """
+        if selected_pages is None:
+            return list(range(total_pages))
+        else:
+            return [p - 1 for p in selected_pages if 1 <= p <= total_pages]
+
+    def _process_single_page(self, page: fitz.Page, page_number: int, 
+                           filename_path: str, processing_data: Dict[str, Any]) -> Dict[str, str]:
+        """
+        Processa uma única página do PDF.
+
+        Args:
+            page (fitz.Page): Página do PDF a ser processada.
+            page_number (int): Número da página (1-based).
+            filename_path (str): Caminho do arquivo sendo processado.
+            processing_data (Dict[str, Any]): Dados de processamento compartilhados.
+
+        Returns:
+            Dict[str, str]: Dados extraídos da página.
+        """
+        logger.info(f"Processando página {page_number}...")
+        
+        lines = self._extract_lines_from_page(page, y_tolerance=3)
+        self._save_to_text(filename_path, [l[0] for l in lines])
+        
+        data = {}
+        page_context = self._initialize_page_context()
+        
+        self._process_page_lines(lines, data, page_context, processing_data)
+        
+        pending_lines = set([l[0] for l in lines]) - processing_data['extracted_lines']
+        if pending_lines:
+            processing_data['pages_pending_lines'][page_number] = list(pending_lines)
+            logger.warning(f"Linhas não processadas (página {page_number}): {pending_lines}")
+        
+        return data
+
+    def _initialize_page_context(self) -> Dict[str, Any]:
+        """
+        Inicializa o contexto para processamento de uma página.
+
+        Returns:
+            Dict[str, Any]: Contexto inicializado com variáveis de estado da página.
+        """
+        return {
+            'fields_dict': self.get_fields(),
+            'section_name': None,
+            'section_name_key': "",
+            'subsection_name': None,
+            'extract_key_value': False,
+            'reading_multiple_lines_content': False,
+            'previous_y0': None
+        }
+
+    def _process_page_lines(self, lines: List[Tuple[str, float, float]], data: Dict[str, str],
+                          page_context: Dict[str, Any], processing_data: Dict[str, Any]) -> None:
+        """
+        Processa todas as linhas de uma página.
+
+            Args:
+            lines (List[Tuple[str, float, float]]): Lista de linhas extraídas da página.
+            data (Dict[str, str]): Dicionário para armazenar dados extraídos.
+            page_context (Dict[str, Any]): Contexto da página atual.
+            processing_data (Dict[str, Any]): Dados de processamento compartilhados.
+        """
+        if lines:
+            page_context['previous_y0'] = lines[0][2]  # y0 é o terceiro elemento
+        
+        for line, x0, y0 in lines:
+            self._process_single_line(line, x0, y0, data, page_context, processing_data)
+            page_context['previous_y0'] = y0
+
+    def _process_single_line(self, line: str, x0: float, y0: float, 
+                           data: Dict[str, str], page_context: Dict[str, Any],
+                           processing_data: Dict[str, Any]) -> None:
+        """
+        Processa uma única linha do PDF.
+
+        Args:
+            line (str): Texto da linha.
+            x0 (float): Coordenada x inicial da linha.
+            y0 (float): Coordenada y da linha.
+            data (Dict[str, str]): Dicionário para armazenar dados extraídos.
+            page_context (Dict[str, Any]): Contexto da página atual.
+            processing_data (Dict[str, Any]): Dados de processamento compartilhados.
+        """
+        logger.debug(f"> Lendo Linha [{x0:.2f}, {y0:.2f} diff {(y0-page_context['previous_y0']):.2f}]: {line}")
+        clean_line = line.strip()
+
+        if clean_line in self.get_ignore_lines():
+            processing_data['extracted_lines'].add(line)
+            return
+
+        if self._handle_section_identification(clean_line, line, page_context, 
+                                             processing_data):
+            return
+
+        clean_line = self._handle_general_fields(clean_line, line, data, 
+                                               page_context, processing_data)
+        if not clean_line:
+            return
+
+        clean_line = self._handle_section_fields(clean_line, line, data, 
+                                               page_context, processing_data)
+
+        self._handle_section_content(clean_line, line, x0, y0, data, 
+                                   page_context, processing_data)
+
+    def _handle_section_identification(self, clean_line: str, line: str,
+                                     page_context: Dict[str, Any], 
+                                     processing_data: Dict[str, Any]) -> bool:
+        """
+        Identifica e processa seções do documento.
+
+        Args:
+            clean_line (str): Linha limpa (sem espaços extras).
+            line (str): Linha original.
+            page_context (Dict[str, Any]): Contexto da página atual.
+            processing_data (Dict[str, Any]): Dados de processamento compartilhados.
+
+        Returns:
+            bool: True se uma seção foi identificada e processada.
+        """
+        if clean_line in processing_data['sections_all'].keys():
+            processing_data['extracted_lines'].add(line)
+            page_context['section_name'] = clean_line
+            logger.debug(f"*** Seção identificada: {page_context['section_name']} ***")
+            page_context['section_name_key'] = f"{TextUtils.normalize(page_context['section_name'])}__"
+            page_context['reading_multiple_lines_content'] = False
+            return True
+        return False
+
+    def _handle_general_fields(self, clean_line: str, line: str, data: Dict[str, str],
+                             page_context: Dict[str, Any], 
+                             processing_data: Dict[str, Any]) -> str:
+        """
+        Processa campos gerais (fora de seções específicas).
+
+        Args:
+            clean_line (str): Linha limpa para processamento.
+            line (str): Linha original.
+            data (Dict[str, str]): Dicionário para armazenar dados extraídos.
+            page_context (Dict[str, Any]): Contexto da página atual.
+            processing_data (Dict[str, Any]): Dados de processamento compartilhados.
+
+        Returns:
+            str: Linha limpa após processamento (pode estar vazia se totalmente processada).
+        """
+        if page_context['fields_dict'].get(None):
+            clean_line = self._extract_labeled_field(
+                page_context['fields_dict'], None, "geral__",
+                clean_line, processing_data['extracted_lines'], data)
+        return clean_line
+
+    def _handle_section_fields(self, clean_line: str, line: str, data: Dict[str, str],
+                             page_context: Dict[str, Any], 
+                             processing_data: Dict[str, Any]) -> str:
+        """
+        Processa campos específicos da seção atual.
+
+        Args:
+            clean_line (str): Linha limpa para processamento.
+            line (str): Linha original.
+            data (Dict[str, str]): Dicionário para armazenar dados extraídos.
+            page_context (Dict[str, Any]): Contexto da página atual.
+            processing_data (Dict[str, Any]): Dados de processamento compartilhados.
+
+        Returns:
+            str: Linha limpa após processamento.
+        """
+        if page_context['fields_dict'].get(page_context['section_name']):
+            clean_line = self._extract_labeled_field(
+                page_context['fields_dict'], page_context['section_name'], 
+                page_context['section_name_key'], clean_line, 
+                processing_data['extracted_lines'], data)
+        return clean_line
+
+    def _handle_section_content(self, clean_line: str, line: str, x0: float, y0: float,
+                              data: Dict[str, str], page_context: Dict[str, Any],
+                              processing_data: Dict[str, Any]) -> None:
+        """
+        Processa o conteúdo dentro de seções identificadas.
+
+        Args:
+            clean_line (str): Linha limpa para processamento.
+            line (str): Linha original.
+            x0 (float): Coordenada x da linha.
+            y0 (float): Coordenada y da linha.
+            data (Dict[str, str]): Dicionário para armazenar dados extraídos.
+            page_context (Dict[str, Any]): Contexto da página atual.
+            processing_data (Dict[str, Any]): Dados de processamento compartilhados.
+        """
+        if not page_context['section_name']:
+            return
+
+        is_subsection = self._check_if_subsection(x0, page_context, processing_data)
+        data_extracted = self._extract_section_data(clean_line, is_subsection, 
+                                                   page_context, processing_data)
+
+        if not page_context['reading_multiple_lines_content'] and data_extracted:
+            self._handle_extracted_data(data_extracted, line, data, page_context, 
+                                      processing_data)
+        else:
+            self._handle_subsection_or_content(clean_line, line, is_subsection, 
+                                             data, page_context, processing_data)
+
+    def _check_if_subsection(self, x0: float, page_context: Dict[str, Any],
+                           processing_data: Dict[str, Any]) -> bool:
+        """
+        Verifica se a linha atual representa uma subseção.
+
+        Args:
+            x0 (float): Coordenada x da linha.
+            page_context (Dict[str, Any]): Contexto da página atual.
+            processing_data (Dict[str, Any]): Dados de processamento compartilhados.
+
+        Returns:
+            bool: True se for uma subseção.
+        """
+        subsections_coordinate_x0 = processing_data['sections_all'].get(
+            page_context['section_name']).get('subsections_coordinate_x0')
+        return (subsections_coordinate_x0 and subsections_coordinate_x0 == x0)
+
+    def _extract_section_data(self, clean_line: str, is_subsection: bool,
+                            page_context: Dict[str, Any], 
+                            processing_data: Dict[str, Any]) -> Optional[Dict[str, str]]:
+        """
+        Extrai dados estruturados de uma linha dentro de uma seção.
+
+        Args:
+            clean_line (str): Linha limpa para processamento.
+            is_subsection (bool): Se a linha é uma subseção.
+            page_context (Dict[str, Any]): Contexto da página atual.
+            processing_data (Dict[str, Any]): Dados de processamento compartilhados.
+
+        Returns:
+            Optional[Dict[str, str]]: Dados extraídos ou None se não houver.
+        """
+        sections_fields = processing_data['sections_all'].get(
+            page_context['section_name']).get('fields', [])
+        
+        data_extracted = None
+        if sections_fields:
+            logger.debug(f"Campos especificados {sections_fields} "
+                        f"para a seção {page_context['section_name']}. "
+                        f"Extraindo-os da linha atual.")
+            result = TextUtils.get_text_after_words(clean_line, sections_fields)
+            # Converte valores None para string vazia para manter consistência
+            data_extracted = {k: (v or "") for k, v in result.items()} if result else None
+
+        if not data_extracted and not is_subsection:
+            result = TextUtils.extract_key_value_pairs(clean_line)
+            # Converte valores None para string vazia para manter consistência  
+            data_extracted = {k: (v or "") for k, v in result.items()} if result else None
+
+        return data_extracted
+
+    def _handle_extracted_data(self, data_extracted: Dict[str, str], line: str,
+                             data: Dict[str, str], page_context: Dict[str, Any],
+                             processing_data: Dict[str, Any]) -> None:
+        """
+        Processa dados extraídos com sucesso de uma linha.
+
+        Args:
+            data_extracted (Dict[str, str]): Dados extraídos da linha.
+            line (str): Linha original.
+            data (Dict[str, str]): Dicionário para armazenar dados extraídos.
+            page_context (Dict[str, Any]): Contexto da página atual.
+            processing_data (Dict[str, Any]): Dados de processamento compartilhados.
+        """
+        logger.debug(f"Data extracted: {data_extracted}")
+        page_context['extract_key_value'] = True
+        processing_data['extracted_lines'].add(line)
+        for key, value in data_extracted.items():
+            data[f"{page_context['section_name_key']}{TextUtils.normalize(key)}"] = value or ""
+
+    def _handle_subsection_or_content(self, clean_line: str, line: str, is_subsection: bool,
+                                    data: Dict[str, str], page_context: Dict[str, Any],
+                                    processing_data: Dict[str, Any]) -> None:
+        """
+        Processa subseções ou conteúdo não estruturado.
+
+        Args:
+            clean_line (str): Linha limpa para processamento.
+            line (str): Linha original.
+            is_subsection (bool): Se a linha é uma subseção.
+            data (Dict[str, str]): Dicionário para armazenar dados extraídos.
+            page_context (Dict[str, Any]): Contexto da página atual.
+            processing_data (Dict[str, Any]): Dados de processamento compartilhados.
+        """
+        if is_subsection:
+            self._handle_subsection_logic(clean_line, page_context)
+
+        processing_data['extracted_lines'].add(line)
+        
+        if not page_context['extract_key_value'] and not is_subsection:
+            self._handle_section_content_value(clean_line, data, page_context)
+        else:
+            self._handle_subsection_identification(clean_line, page_context)
+            page_context['extract_key_value'] = False
+
+    def _handle_subsection_logic(self, clean_line: str, page_context: Dict[str, Any]) -> None:
+        """
+        Processa lógica específica de subseções.
+
+        Args:
+            clean_line (str): Linha limpa para processamento.
+            page_context (Dict[str, Any]): Contexto da página atual.
+        """
+        if not ":" in clean_line:
+            page_context['subsection_name'] = clean_line
+            page_context['reading_multiple_lines_content'] = False
+            page_context['section_name_key'] = f"{TextUtils.normalize(page_context['section_name'])}__"
+        else:
+            page_context['section_name_key'] = (
+                f"{TextUtils.normalize(page_context['section_name'])}__"
+                f"{TextUtils.normalize(page_context['subsection_name'])}__"
+            )
+        
+        clean_line = clean_line.replace(":", "")
+
+    def _handle_section_content_value(self, clean_line: str, data: Dict[str, str],
+                                    page_context: Dict[str, Any]) -> None:
+        """
+        Processa valores de conteúdo de seção.
+
+        Args:
+            clean_line (str): Linha limpa para processamento.
+            data (Dict[str, str]): Dicionário para armazenar dados extraídos.
+            page_context (Dict[str, Any]): Contexto da página atual.
+        """
+        section_key = page_context['section_name_key'].rstrip("_")
+        logger.debug(f"Extraindo valor para {section_key}")
+        
+        if data.get(section_key) is None:
+            data[section_key] = clean_line
+        else:
+            page_context['reading_multiple_lines_content'] = True
+            data[section_key] += f"; {clean_line}"
+
+    def _handle_subsection_identification(self, clean_line: str, 
+                                        page_context: Dict[str, Any]) -> None:
+        """
+        Identifica e processa subseções.
+
+        Args:
+            clean_line (str): Linha limpa para processamento.
+            page_context (Dict[str, Any]): Contexto da página atual.
+        """
+        page_context['section_name_key'] = (
+            f"{page_context['section_name_key']}"
+            f"{TextUtils.normalize(clean_line)}__"
+        )
+        logger.debug(f"Subseção '{page_context['subsection_name']}' "
+                    f"identificada, ID {page_context['section_name_key']}.")
+
+    def _save_extraction_results(self, filename_path: str, pages_data: List[Dict[str, str]]) -> None:
+        """
+        Salva os resultados da extração em formato JSON.
+
+        Args:
+            filename_path (str): Caminho do arquivo original.
+            pages_data (List[Dict[str, str]]): Dados extraídos de todas as páginas.
+        """
+        base_name = os.path.splitext(os.path.basename(filename_path))[0]
+        output_path = os.path.join(self._result_output_directory, f"{base_name}.json")
+        logger.debug(f"Salvando json em {output_path}")
+        
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(pages_data, f, indent=4, ensure_ascii=False)
 
     def _process_report(
             self, filename_path: str,
@@ -386,186 +782,26 @@ class SiscanReportExtractor(ABC):
                 - Um DataFrame contendo os dados estruturados extraídos do
                   laudo.
         """
-        sections_all = self.get_sections_all()
-        pages_data = []
-        pages_pending_lines: Dict[str, List[str]] = {}
-        extracted_lines = set()
-
         logger.info(f"Processando PDF {filename_path}...")
-
+        
+        processing_data = self._initialize_processing_data()
+        
         doc = fitz.open(filename_path)
         total_pages = len(doc)
-
-        if selected_pages is None:
-            page_indices = range(total_pages)
-        else:
-            page_indices = [p - 1 for p in selected_pages if
-                            1 <= p <= total_pages]
+        page_indices = self._get_page_indices(total_pages, selected_pages)
 
         for i in page_indices:
             page = doc[i]
-            data = {}
             page_number = i + 1  # para exibição no log (1-based)
-
-            logger.info(f"Processando página {page_number}...")
-
-            # Extrai as linhas da página utilizando PyMuPDF
-            lines = self._extract_lines_from_page(page, y_tolerance=3)
-            self._save_to_text(filename_path, [l[0] for l in lines])
-
-            fields_dict = self.get_fields()
-            section = {}
-            section_name = None
-            section_name_key = ""
-            subsection_name = None
-            extract_key_value = False
-
-            reading_multiple_lines_content = False
-
-            previous_y0 = lines[0][-1]
-            for line, x0, y0 in lines:
-                data_extracted = None
-
-                logger.debug(f"> Lendo Linha [{x0:.2f}, {y0:.2f} diff {(y0-previous_y0):.2f}]: {line}")
-                clean_line = line.strip()
-
-                if clean_line in self.get_ignore_lines():
-                    extracted_lines.add(line)
-                    previous_y0 = y0
-                    continue
-
-                if clean_line in sections_all.keys():
-                    extracted_lines.add(line)
-                    section_name = clean_line
-                    logger.debug(f"*** Seção identificada: {section_name} ***")
-                    section_name_key = f"{TextUtils.normalize(section_name)}__"
-                    previous_y0 = y0
-                    reading_multiple_lines_content = False
-                    continue
-
-                # Extrai campos definidos em 'fields_dict' diretamente da linha,
-                # independentemente da seção atual, no caso None.
-
-                if fields_dict.get(None):
-                    clean_line = self._extract_labeled_field(
-                        fields_dict, None, "geral__",
-                        clean_line, extracted_lines, data)
-                    # Se a linha foi totalmente processada, pula para a próxima
-                    if not clean_line:
-                        previous_y0 = y0
-                        continue
-
-                if fields_dict.get(section_name):
-                    # extrai campos definidos em 'fields_dict' diretamente da
-                    # linha da seção atual
-                    clean_line = self._extract_labeled_field(
-                        fields_dict, section_name, section_name_key,
-                        clean_line, extracted_lines, data)
-
-                if section_name:
-                    is_subsection = False
-                    subsections_coordinate_x0 = sections_all.get(
-                        section_name).get('subsections_coordinate_x0')
-                    if (subsections_coordinate_x0
-                            and subsections_coordinate_x0 == x0):
-                        is_subsection = True
-
-                    # Se foi especificado campos em 'fields' de 'sections_all'
-                    # da seção atual, extrai da linha atual esses campos e
-                    # seus respectivos valores.
-                    sections_fields = sections_all.get(section_name).get(
-                        'fields', [])
-                    if sections_fields:
-                        logger.debug(f"Campos especificados {sections_fields} "
-                                     f"para a seção {section_name}. "
-                                     f"Extraindo-os da linha atual.")
-                        data_extracted = TextUtils.get_text_after_words(
-                            clean_line, sections_fields)
-
-                    # Se o dicionário 'data_extracted' estiver vazio, tenta
-                    # extrair os campos e valores seguindo o padrão
-                    # 'rótulo:valor´.
-                    if not data_extracted and not is_subsection:
-                        data_extracted = TextUtils.extract_key_value_pairs(
-                            clean_line)
-
-                    # dicionário 'data_extracted' possui os campos e seus
-                    # respectivos valores extraídos da linha atual.
-                    # Se 'reading_multiple_lines_content' for True, significa
-                    # que está lendo valores de um campo com múltiplas linhas.
-                    # Nesse caso, ignora extração do padrão 'rótulo:valor'
-                    if not reading_multiple_lines_content and data_extracted:
-                        logger.debug(f"Data extracted: {data_extracted}")
-                        extract_key_value = True
-                        extracted_lines.add(line)
-                        for key, value in data_extracted.items():
-                            data[
-                                f"{section_name_key}{TextUtils.normalize(key)}"] = value
-                        previous_y0 = y0
-                        continue
-                    else:
-                        if is_subsection:
-                            # if (y0 - previous_y0) > 20.0:
-                            if not ":" in clean_line:
-                                # Nova subseção.
-                                subsection_name = clean_line
-                                reading_multiple_lines_content = False
-
-                                # reinicia 'section_name_key' para o nome da
-                                # seção
-                                section_name_key = f"{TextUtils.normalize(section_name)}__"
-                            else:
-
-                                # reinicia 'section_name_key' para o nome da
-                                # subseção.
-                                section_name_key = (
-                                    f"{TextUtils.normalize(section_name)}__"
-                                    f"{TextUtils.normalize(subsection_name)}__"
-                                )
-
-                            # removendo o caracter ":" de 'clean_line'
-                            clean_line = clean_line.replace(":", "")
-
-                        extracted_lines.add(line)
-                        if not extract_key_value and not is_subsection:
-                            section_name_key = section_name_key.rstrip("_")
-                            logger.debug(f"Extraindo valor para {section_name_key}")
-                            if data.get(section_name_key) is None:
-                                data[section_name_key] = clean_line
-                            else:
-                                reading_multiple_lines_content = True
-                                data[section_name_key] += f"; {clean_line}"
-                        else:
-                            section_name_key = (
-                                f"{section_name_key}"
-                                f"{TextUtils.normalize(clean_line)}__"
-                            )
-                            logger.debug(f"Subseção '{subsection_name}' "
-                                         f"identificada, ID "
-                                         f"{section_name_key}.")
-                            extract_key_value = False
-                previous_y0 = y0
-
-            pending_lines = set([l[0] for l in lines]) - extracted_lines
-            if pending_lines:
-                pages_pending_lines[page_number] = list(pending_lines)
-                logger.warning(
-                    f"Linhas não processadas (página {page_number}): "
-                    f"{pending_lines}")
-
-            pages_data.append(data)
+            
+            page_data = self._process_single_page(page, page_number, filename_path, processing_data)
+            processing_data['pages_data'].append(page_data)
 
         doc.close()
-
-        # Salva o JSON com os dados extraídos, campos e valores
-        base_name = os.path.splitext(os.path.basename(filename_path))[0]
-        output_path = os.path.join(self._result_output_directory,
-                                   f"{base_name}.json")
-        logger.debug(f"Salvando json em {output_path}")
-        with open(output_path, 'w', encoding='utf-8') as f:
-            json.dump(pages_data, f, indent=4, ensure_ascii=False)
-
-        return pages_pending_lines, pd.DataFrame(pages_data)
+        
+        self._save_extraction_results(filename_path, processing_data['pages_data'])
+        
+        return processing_data['pages_pending_lines'], pd.DataFrame(processing_data['pages_data'])
 
     def process(self,
                 selected_pages: Optional[List[int]] = None
